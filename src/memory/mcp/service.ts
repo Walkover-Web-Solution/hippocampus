@@ -4,13 +4,17 @@ import path from 'path';
 import { loadApproach } from '../approaches/registry';
 import { answer } from '../core/answer';
 import { DATA_DIR } from '../core/embed';
-import { IdentityDirectory, Role, Team } from '../core/identity';
+import { IdentityDirectory } from '../core/identity';
 import { defaultScope, readableScopes, writableScopes } from '../core/scope';
 import type { MemoryApproach, MemoryGraph, PersonRef, RawMessage, RecalledMemory, Scope, Turn } from '../core/types';
 import { EventLog, MemoryEvent, classifyNote } from './events';
+import { OrgWorld, findOrg, normalizeWorld, orgSpaces, orgView, personalSpace, spaceOwner } from './orgs';
 
-// The memory service behind the MCP tools and the UI: who is asking (world.json), which memory
-// version handles it, and a record of every request and what the version did with it.
+export type { World } from './orgs';
+
+// The memory service behind the MCP tools and the UI: who is asking (world.json) and in which org, which
+// memory version handles it, and a record of every request and what the version did with it. A request only
+// ever sees its org's people, teams and memory spaces.
 
 export const MCP_DIR = path.join(DATA_DIR, 'mcp');
 
@@ -24,20 +28,16 @@ export const FEATURED_VERSIONS = [
     'naive',
 ];
 
-export interface World {
-    defaults: { person: string; team: string | null };
-    people: PersonRef[];
-    teams: Team[];
-    memberships: { personId: string; teamId: string; role: Role }[];
-}
-
 export interface Identity {
     person: PersonRef;
     teamId: string | null;
+    orgId: string;
 }
 
 export interface RememberRequest {
     version: string;
+    // id, slug or name; none: the default org.
+    org?: string | null;
     person?: string;
     team?: string | null;
     // user: the person said it; agent: an agent inferred it (stored as unconfirmed).
@@ -56,6 +56,7 @@ export interface RememberRequest {
 
 export interface RecallRequest {
     version: string;
+    org?: string | null;
     person?: string;
     team?: string | null;
     query: string;
@@ -87,27 +88,36 @@ export class MemoryService {
         }
     }
 
-    world(): World {
+    world(): OrgWorld {
         if (!existsSync(this.worldFile)) copyFileSync(path.join(__dirname, 'world.example.json'), this.worldFile);
         // Editors like Notepad (and PowerShell's Set-Content) may add a byte-order mark.
-        return JSON.parse(readFileSync(this.worldFile, 'utf8').replace(/^﻿/, ''));
+        return normalizeWorld(JSON.parse(readFileSync(this.worldFile, 'utf8').replace(/^﻿/, '')));
     }
 
-    private directory(world: World): IdentityDirectory {
-        return new IdentityDirectory(world.people, world.teams, world.memberships.map((m) => ({ ...m, validFrom: new Date(0), validTo: null })));
+    // The org's people, teams and memberships only: what its memory may know about.
+    private directory(world: OrgWorld, orgId: string): IdentityDirectory {
+        const view = orgView(world, orgId);
+        return new IdentityDirectory(view.people, view.teams, view.memberships.map((m) => ({ ...m, validFrom: new Date(0), validTo: null })));
     }
 
-    // person: id, name or alias; team: id or name, "none"/"" for no team, undefined for the default.
-    identity(person?: string, team?: string | null): Identity {
+    // org: id, slug or name, none for the default; person: id, name or alias, who must be a member of the org;
+    // team: one of the org's teams by id or name, "none"/"" for no team, undefined for the default.
+    identity(person?: string, team?: string | null, org?: string | null): Identity {
         const world = this.world();
-        const dir = this.directory(world);
-        const found = dir.resolvePerson(person ?? world.defaults.person);
-        if (!found) throw new Error(`Unknown person "${person}". Known: ${world.people.map((p) => p.id).join(', ')}`);
-        const wanted = team === undefined ? world.defaults.team : team;
-        if (wanted === null || wanted === '' || wanted === 'none') return { person: found, teamId: null };
-        const t = world.teams.find((x) => x.id === wanted || x.name.toLowerCase() === wanted.toLowerCase());
-        if (!t) throw new Error(`Unknown team "${wanted}". Known: ${world.teams.map((x) => `${x.id} (${x.name})`).join(', ')}`);
-        return { person: found, teamId: t.id };
+        const o = findOrg(world, org);
+        const view = orgView(world, o.id);
+        const found = this.directory(world, o.id).resolvePerson(person ?? world.defaults.person);
+        if (!found) throw new Error(`Unknown person "${person}" in ${o.name}. Members: ${view.people.map((p) => p.id).join(', ')}`);
+        const wanted = team === undefined ? (o.id === world.defaults.org ? world.defaults.team : null) : team;
+        if (wanted === null || wanted === '' || wanted === 'none') return { person: found, teamId: null, orgId: o.id };
+        const t = view.teams.find((x) => x.id === wanted || x.name.toLowerCase() === wanted.toLowerCase());
+        if (!t) throw new Error(`Unknown team "${wanted}" in ${o.name}. Known: ${view.teams.map((x) => `${x.id} (${x.name})`).join(', ')}`);
+        return { person: found, teamId: t.id, orgId: o.id };
+    }
+
+    // What the person can read in the org now: their personal space there and the active team.
+    private readable(world: OrgWorld, who: Identity, at: Date): Scope[] {
+        return readableScopes(this.directory(world, who.orgId), who.person.id, who.teamId, at, personalSpace(world, who.orgId, who.person.id));
     }
 
     async approach(version: string): Promise<MemoryApproach> {
@@ -138,12 +148,13 @@ export class MemoryService {
 
     // Queues the write and returns its event at once; `done` settles when the version has processed it.
     remember(req: RememberRequest): { event: MemoryEvent; done: Promise<MemoryEvent> } {
-        const { person, teamId } = this.identity(req.person, req.team);
+        const who = this.identity(req.person, req.team, req.org);
+        const { person, teamId } = who;
         const occurredAt = new Date(req.occurredAt ?? Date.now()).toISOString();
         const id = randomUUID();
         const event = this.events.record({
             id, group: req.group ?? id, at: new Date().toISOString(), version: req.version, source: req.source, client: req.client ?? null,
-            kind: 'remember', person: person.id, team: teamId, status: 'queued',
+            kind: 'remember', org: who.orgId, person: person.id, team: teamId, status: 'queued',
             message: {
                 kind: req.kind ?? 'user', agent: req.agent ?? req.client ?? 'manual', occurredAt, turns: req.turns, context: req.context ?? [],
                 ...(req.assistantConfirmed ? { assistantConfirmed: true } : {}),
@@ -152,19 +163,21 @@ export class MemoryService {
         this.noteWrite(req.version, occurredAt);
 
         const previous = this.queues.get(req.version) ?? Promise.resolve();
-        const done = previous.then(() => this.process(event, person, teamId));
+        const done = previous.then(() => this.process(event, who));
         this.queues.set(req.version, done.catch(() => undefined));
         return { event, done };
     }
 
-    private async process(event: MemoryEvent, person: PersonRef, teamId: string | null): Promise<MemoryEvent> {
+    private async process(event: MemoryEvent, who: Identity): Promise<MemoryEvent> {
+        const { person, teamId, orgId } = who;
         const started = Date.now();
         this.events.update(event, { status: 'running' });
         try {
             const version = event.version;
             const approach = await this.approach(version);
             const world = this.world();
-            const dir = this.directory(world);
+            const dir = this.directory(world, orgId);
+            const personal = personalSpace(world, orgId, person.id);
             const message = event.message!;
             const at = new Date(message.occurredAt);
             const msg: RawMessage = {
@@ -174,8 +187,8 @@ export class MemoryService {
                 ...(message.assistantConfirmed ? { assistantConfirmed: true } : {}),
             };
             const result = await approach.ingest(msg, {
-                writableScopes: writableScopes(dir, person.id, teamId, at).map((s) => this.ns(version, s)),
-                defaultScope: this.ns(version, defaultScope(dir, person.id, teamId, at)),
+                writableScopes: writableScopes(dir, person.id, teamId, at, personal).map((s) => this.ns(version, s)),
+                defaultScope: this.ns(version, defaultScope(dir, person.id, teamId, at, personal)),
                 teamRole: teamId ? dir.roleIn(person.id, teamId, at) : null,
                 now: at,
                 directory: dir.directory(),
@@ -188,7 +201,8 @@ export class MemoryService {
     }
 
     async recall(req: RecallRequest): Promise<MemoryEvent> {
-        const { person, teamId } = this.identity(req.person, req.team);
+        const who = this.identity(req.person, req.team, req.org);
+        const { person, teamId } = who;
         const latest = this.latestWrite.get(req.version);
         const realNow = new Date().toISOString();
         const now = req.now ? new Date(req.now).toISOString() : latest && latest > realNow ? latest : realNow;
@@ -196,13 +210,14 @@ export class MemoryService {
         const id = randomUUID();
         const event = this.events.record({
             id, group: req.group ?? id, at: realNow, version: req.version, source: req.source, client: req.client ?? null,
-            kind: 'recall', person: person.id, team: teamId, status: 'running', query,
+            kind: 'recall', org: who.orgId, person: person.id, team: teamId, status: 'running', query,
         });
         const started = Date.now();
         try {
             const approach = await this.approach(req.version);
-            const dir = this.directory(this.world());
-            const scopes = readableScopes(dir, person.id, teamId, new Date(now));
+            const world = this.world();
+            const dir = this.directory(world, who.orgId);
+            const scopes = this.readable(world, who, new Date(now));
             const result = await approach.recall({
                 asPersonId: person.id, activeTeamId: teamId, query: query.text, now, asOf: query.asOf,
                 includeProposed: query.includeProposed, topK: query.topK,
@@ -218,27 +233,26 @@ export class MemoryService {
     }
 
     // Everything the person can currently see in this version (not recorded as an event).
-    async list(version: string, person?: string, team?: string | null, asOf?: string | null): Promise<RecalledMemory[]> {
-        const { person: who, teamId } = this.identity(person, team);
+    async list(version: string, person?: string, team?: string | null, asOf?: string | null, org?: string | null): Promise<RecalledMemory[]> {
+        const who = this.identity(person, team, org);
         const approach = await this.approach(version);
-        const dir = this.directory(this.world());
-        const scopes = readableScopes(dir, who.id, teamId, new Date()).map((s) => this.ns(version, s));
+        const scopes = this.readable(this.world(), who, new Date()).map((s) => this.ns(version, s));
         const memories = await approach.snapshot(scopes, asOf ? new Date(asOf) : undefined);
         return memories.map((m) => this.plainMemory(version, m));
     }
 
     // The version's entities and the facts between them, as the person sees them (null: no graph to show).
     // "Now" is the current time or the latest write, whichever is later, as for recall.
-    // everyone: every person's personal memory and every team's (the admin's see-all view while testing).
-    async graph(version: string, person?: string, team?: string | null, asOf?: string | null, history = false, everyone = false): Promise<MemoryGraph | null> {
-        const { person: who, teamId } = this.identity(person, team);
+    // everyone: every member's personal memory and every team's in the org (the admin's see-all view while testing).
+    async graph(version: string, person?: string, team?: string | null, asOf?: string | null, history = false, everyone = false, org?: string | null): Promise<MemoryGraph | null> {
+        const who = this.identity(person, team, org);
         const approach = await this.approach(version);
         if (!approach.inspectGraph) return null;
         const latest = this.latestWrite.get(version);
         const realNow = new Date().toISOString();
         const at = new Date(asOf ?? (latest && latest > realNow ? latest : realNow));
         const world = this.world();
-        const scopes = (everyone ? this.allScopes(world) : readableScopes(this.directory(world), who.id, teamId, at)).map((s) => this.ns(version, s));
+        const scopes = (everyone ? orgSpaces(world, who.orgId) : this.readable(world, who, at)).map((s) => this.ns(version, s));
         const g = await approach.inspectGraph(scopes, at, history);
         const plain = (text: string) => this.plain(version, text);
         const names = new Map(world.people.map((p) => [p.id, p.name]));
@@ -264,31 +278,32 @@ export class MemoryService {
 
     // What waits in working memory for this person: the active team's buffer and their own (null: the
     // version has no working memory).
-    async workingMemory(version: string, person?: string, team?: string | null, everyone = false) {
-        const { person: who, teamId } = this.identity(person, team);
+    async workingMemory(version: string, person?: string, team?: string | null, everyone = false, org?: string | null) {
+        const who = this.identity(person, team, org);
         const approach = await this.approach(version);
         if (!approach.workingMemory) return null;
         const world = this.world();
-        const scopes = (everyone ? this.allScopes(world) : readableScopes(this.directory(world), who.id, teamId, new Date())).map((s) => this.ns(version, s));
+        const scopes = (everyone ? orgSpaces(world, who.orgId) : this.readable(world, who, new Date())).map((s) => this.ns(version, s));
         return (await approach.workingMemory(scopes)).map((w) => ({ ...w, id: this.plain(version, w.id), scope: this.plain(version, w.scope) as Scope }));
     }
 
     // Consolidate (or dream over) the active team's scope and the person's own, now; recorded as an event.
-    async maintain(version: string, kind: 'consolidate' | 'dream', person?: string, team?: string | null, source: MemoryEvent['source'] = 'ui'): Promise<MemoryEvent> {
-        const { person: who, teamId } = this.identity(person, team);
+    async maintain(version: string, kind: 'consolidate' | 'dream', person?: string, team?: string | null, source: MemoryEvent['source'] = 'ui', org?: string | null): Promise<MemoryEvent> {
+        const identity = this.identity(person, team, org);
+        const { person: who, teamId } = identity;
         const id = randomUUID();
-        const event = this.events.record({ id, group: id, at: new Date().toISOString(), version, source, client: 'ui', kind, person: who.id, team: teamId, status: 'running' });
+        const event = this.events.record({ id, group: id, at: new Date().toISOString(), version, source, client: 'ui', kind, org: identity.orgId, person: who.id, team: teamId, status: 'running' });
         const started = Date.now();
         try {
             const approach = await this.approach(version);
             const run = kind === 'consolidate' ? approach.consolidate?.bind(approach) : approach.dream?.bind(approach);
             if (!run) throw new Error(`${version} has no ${kind === 'consolidate' ? 'working memory' : 'dream pass'} (try a +consolidate version)`);
             const world = this.world();
-            const dir = this.directory(world);
+            const dir = this.directory(world, identity.orgId);
             const latest = this.latestWrite.get(version);
             const now = new Date(latest && latest > new Date().toISOString() ? latest : Date.now());
             const notes: string[] = [];
-            for (const scope of writableScopes(dir, who.id, teamId, now)) {
+            for (const scope of writableScopes(dir, who.id, teamId, now, personalSpace(world, identity.orgId, who.id))) {
                 notes.push(...(await run(this.ns(version, scope), dir.directory(), now)));
             }
             const steps = (notes.length ? notes : ['nothing waiting']).map((n) => classifyNote(this.plain(version, n)));
@@ -302,9 +317,9 @@ export class MemoryService {
     // so the admin view can follow it like a save.
     private recordSystem(version: string, kind: 'consolidate' | 'dream', scope: string, client: string, notes: string[], ms: number | undefined, error?: string) {
         const id = randomUUID();
-        const person = scope.startsWith('personal:') ? scope.slice('personal:'.length) : null;
+        const { orgId, personId: person } = spaceOwner(this.world(), scope);
         const event = this.events.record({
-            id, group: id, at: new Date().toISOString(), version, source: 'system', client, kind,
+            id, group: id, at: new Date().toISOString(), version, source: 'system', client, kind, org: orgId,
             person: person ?? 'system', team: person ? null : scope.replace(/^team:/, ''), status: error ? 'error' : 'done',
         });
         this.events.update(event, { steps: notes.map((n) => classifyNote(n)), ...(ms !== undefined ? { ms } : {}), ...(error ? { error } : {}) });
@@ -318,7 +333,10 @@ export class MemoryService {
             const started = Date.now();
             const approach = await this.approach(version);
             if (!approach.consolidateOverdue) return { notes: 0, ms: 0 };
-            const notes = (await approach.consolidateOverdue(new Date(), this.directory(this.world()).directory(), `~${version}`)).map((n) => this.plain(version, n));
+            // Each buffer is filed with its own org's people.
+            const world = this.world();
+            const peopleOf = (scope: Scope) => this.directory(world, spaceOwner(world, scope).orgId).directory();
+            const notes = (await approach.consolidateOverdue(new Date(), peopleOf, `~${version}`)).map((n) => this.plain(version, n));
             const ms = Date.now() - started;
             // Each filing's notes start with "consolidated N message(s) from <scope>".
             const filings: { scope: string; notes: string[] }[] = [];
@@ -341,7 +359,9 @@ export class MemoryService {
             const started = Date.now();
             const approach = await this.approach(version);
             if (!approach.consolidate) throw new Error(`${version} has no working memory`);
-            const notes = (await approach.consolidate(this.ns(version, scope), this.directory(this.world()).directory())).map((n) => this.plain(version, n));
+            const world = this.world();
+            const people = this.directory(world, spaceOwner(world, scope).orgId).directory();
+            const notes = (await approach.consolidate(this.ns(version, scope), people)).map((n) => this.plain(version, n));
             const ms = Date.now() - started;
             if (notes.length) this.recordSystem(version, 'consolidate', scope, 'admin', notes, ms);
             return { notes, ms };
@@ -374,24 +394,29 @@ export class MemoryService {
     }
 
     // One dream over every memory space of the version (each person's, each team's), in the write queue.
-    dreamAll(version: string, client: 'timer' | 'admin' = 'admin'): Promise<{ scopes: number; notes: string[]; ms: number }> {
+    // orgId: only that org's spaces (an org admin's run); none: every org (the nightly run).
+    dreamAll(version: string, client: 'timer' | 'admin' = 'admin', orgId?: string): Promise<{ scopes: number; notes: string[]; ms: number }> {
         const previous = this.queues.get(version) ?? Promise.resolve();
         const done = previous.then(async () => {
             const started = Date.now();
             const approach = await this.approach(version);
             if (!approach.dream) return { scopes: 0, notes: [], ms: 0 };
             const world = this.world();
-            const directory = this.directory(world).directory();
             const notes: string[] = [];
-            const scopes = this.allScopes(world);
-            for (const scope of scopes) {
-                const began = Date.now();
-                const out = (await approach.dream(this.ns(version, scope), directory, new Date())).map((n) => this.plain(version, n));
-                notes.push(...out.map((n) => `${scope}: ${n}`));
-                // Only spaces where dreaming did something get an event.
-                if (out.some((n) => !n.startsWith('nothing to '))) this.recordSystem(version, 'dream', scope, client, out, Date.now() - began);
+            let count = 0;
+            // Org by org, each with only its own people.
+            for (const org of world.orgs.filter((o) => !orgId || o.id === orgId)) {
+                const directory = this.directory(world, org.id).directory();
+                for (const scope of orgSpaces(world, org.id)) {
+                    count++;
+                    const began = Date.now();
+                    const out = (await approach.dream(this.ns(version, scope), directory, new Date())).map((n) => this.plain(version, n));
+                    notes.push(...out.map((n) => `${scope}: ${n}`));
+                    // Only spaces where dreaming did something get an event.
+                    if (out.some((n) => !n.startsWith('nothing to '))) this.recordSystem(version, 'dream', scope, client, out, Date.now() - began);
+                }
             }
-            return { scopes: scopes.length, notes, ms: Date.now() - started };
+            return { scopes: count, notes, ms: Date.now() - started };
         });
         this.queues.set(version, done.catch(() => undefined));
         return done;
@@ -419,10 +444,6 @@ export class MemoryService {
             }
         }, 60_000);
         this.dreamTimer.unref();
-    }
-
-    private allScopes(world: World): Scope[] {
-        return [...world.people.map((p) => `personal:${p.id}` as Scope), ...world.teams.map((t) => `team:${t.id}` as Scope)];
     }
 
     private plainMemory(version: string, m: RecalledMemory): RecalledMemory {

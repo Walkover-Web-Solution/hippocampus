@@ -108,7 +108,8 @@ async function main() {
     const { APPROACH_NAMES: ALL_VERSIONS } = await import('../approaches/registry');
     const { MemoryService, FEATURED_VERSIONS: ALL_FEATURED, MCP_DIR } = await import('./service');
     const { buildMcpServer } = await import('./tools');
-    const { AccessStore, isAdmin, upsertPerson } = await import('./access');
+    const { AccessStore, upsertPerson } = await import('./access');
+    const { findOrg, isOrgAdmin, orgRole, orgSpaces, orgView, personalSpace } = await import('./orgs');
     const { TeamOAuth, mountOAuth } = await import('./oauth');
     const { interactions } = await import('./insights');
     const { writeFileSync } = await import('fs');
@@ -152,7 +153,7 @@ async function main() {
         const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
         const version = args.version ?? FEATURED_VERSIONS[0];
         if (!APPROACH_NAMES.includes(version)) throw new Error(`Unknown version "${version}". Known: ${APPROACH_NAMES.join(', ')}`);
-        const server = buildMcpServer(service, { version, person: args.person, team: args.team, source: 'stdio' });
+        const server = buildMcpServer(service, { version, org: args.org, person: args.person, team: args.team, source: 'stdio' });
         await server.connect(new StdioServerTransport());
         console.error(`memory MCP (stdio) ready: ${version}`);
         return;
@@ -182,31 +183,59 @@ async function main() {
 
     app.get('/health', (_req, res) => res.json({ ok: true }));
 
-    // ---- Admin: add a teammate (or find them by name) and issue them a fresh token ----
-    app.post('/admin/people', (req, res) => {
+    // ---- Admin requests act on one org: ?org= (or "org" in the body), the default org when absent ----
+    // Returns the org's id when the caller is an owner or admin of it; otherwise answers the request and returns null.
+    const adminOrg = (req: any, res: any): string | null => {
         const caller = access.enabled ? access.personFor(bearer(req)) : undefined;
         const world = service.world();
-        if (!caller || !isAdmin(world, caller)) {
-            res.status(caller ? 403 : 401).json({ error: caller ? 'Only admins can add people' : 'Missing or unknown bearer token' });
-            return;
+        let orgId: string;
+        try {
+            orgId = findOrg(world, str(req.query.org) ?? str(req.body?.org)).id;
+        } catch (error: any) {
+            res.status(404).json({ error: error?.message ?? String(error) });
+            return null;
         }
+        if (!caller || !isOrgAdmin(world, orgId, caller)) {
+            res.status(caller ? 403 : 401).json({ error: caller ? 'Only admins of this org can do this' : 'Missing or unknown bearer token' });
+            return null;
+        }
+        return orgId;
+    };
+    // An org's connection URLs name it unless it is the default org, so links from before orgs keep working.
+    const orgQuery = (orgId: string) => (orgId === service.world().defaults.org ? '' : `?org=${findOrg(service.world(), orgId).slug}`);
+
+    // ---- Admin: add a person to the org (or find them by email, then by name) and issue them a token ----
+    app.post('/admin/people', (req, res) => {
+        const orgId = adminOrg(req, res);
+        if (!orgId) return;
         const name = str(req.body?.name)?.trim();
         const email = str(req.body?.email)?.trim();
         if (!name || name.length > 80 || !email) {
-            res.status(400).json({ error: 'Send {"name": "Full Name", "email": "name@company.com", "aliases": ["Nickname"], "team": "optional team id"}' });
+            res.status(400).json({ error: 'Send {"name": "Full Name", "email": "name@company.com", "aliases": ["Nickname"], "team": "optional team id", "org": "optional org"}' });
             return;
         }
         const aliasList = Array.isArray(req.body.aliases) ? req.body.aliases.filter((a: unknown) => typeof a === 'string') : [];
         try {
-            const { person, team } = upsertPerson(world, { name, email, aliases: aliasList, team: str(req.body.team) });
+            const world = service.world();
+            const { person, team } = upsertPerson(world, { name, email, aliases: aliasList, team: str(req.body.team), org: orgId });
             writeFileSync(path.join(MCP_DIR, 'world.json'), JSON.stringify(world, null, 2));
-            const token = access.issue(person.id);
             const versionName = urlName(FEATURED_VERSIONS[0]);
+            const q = orgQuery(orgId);
+            // A token is per person for now: someone already using the memory keeps theirs, and it works in every
+            // org they belong to. Issuing a new one would break their existing links.
+            if (access.has(person.id) && req.body.reissue !== true) {
+                res.json({
+                    id: person.id, name: person.name, email: person.email, aliases: person.aliases, org: orgId, team: team.id, token: null,
+                    note: `Already has a token. Their existing link works here with "${q || '(no query)'}" added; send "reissue": true for a new token, which ends their current links.`,
+                });
+                return;
+            }
+            const token = access.issue(person.id);
             res.json({
-                id: person.id, name: person.name, email: person.email, aliases: person.aliases, team: team.id, token,
+                id: person.id, name: person.name, email: person.email, aliases: person.aliases, org: orgId, team: team.id, token,
                 // For apps that take only a URL (claude.ai, ChatGPT): add it as a connector with no authentication.
-                link: `${base}/u/${token}/mcp/${versionName}`,
-                connect: `claude mcp add --transport http memory "${base}/mcp/${versionName}" --header "Authorization: Bearer ${token}"`,
+                link: `${base}/u/${token}/mcp/${versionName}${q}`,
+                connect: `claude mcp add --transport http memory "${base}/mcp/${versionName}${q}" --header "Authorization: Bearer ${token}"`,
             });
         } catch (error: any) {
             res.status(400).json({ error: error?.message ?? String(error) });
@@ -214,19 +243,12 @@ async function main() {
     });
 
     // ---- Admin: sign a person out everywhere; issue a fixed OAuth client for apps that don't register themselves ----
-    const adminCaller = (req: any, res: any): boolean => {
-        const caller = access.enabled ? access.personFor(bearer(req)) : undefined;
-        if (!caller || !isAdmin(service.world(), caller)) {
-            res.status(caller ? 403 : 401).json({ error: caller ? 'Only admins can do this' : 'Missing or unknown bearer token' });
-            return false;
-        }
-        return true;
-    };
     app.post('/admin/people/:id/revoke', (req, res) => {
-        if (!adminCaller(req, res)) return;
+        const orgId = adminOrg(req, res);
+        if (!orgId) return;
         const id = req.params.id;
-        if (!service.world().people.some((p) => p.id === id)) {
-            res.status(404).json({ error: `Unknown person "${id}"` });
+        if (!orgRole(service.world(), orgId, id)) {
+            res.status(404).json({ error: `Unknown person "${id}" in this org` });
             return;
         }
         access.revoke(id);
@@ -234,7 +256,7 @@ async function main() {
         res.json({ id, revoked: true, note: 'Their token, link and app sign-ins stop working. Add them again to issue a new token.' });
     });
     app.post('/admin/oauth-clients', (req, res) => {
-        if (!adminCaller(req, res)) return;
+        if (!adminOrg(req, res)) return;
         const name = str(req.body?.name)?.trim();
         const redirects = Array.isArray(req.body?.redirect_uris) ? req.body.redirect_uris.filter((u: unknown) => typeof u === 'string' && /^https:\/\//.test(u)) : [];
         if (!oauth || !name || !redirects.length) {
@@ -247,13 +269,20 @@ async function main() {
     // ---- Admin views (read-only): who uses memory and how, and the memory graph as the admin sees it ----
     // Activity carries counts, apps and times only, never what anyone said; the graph is the admin's own
     // view (their personal memory plus their team's), so other people's personal memory stays private.
+    // The org's events: those from before orgs (no org) belong to the first org.
+    const eventsOf = (orgId: string) => {
+        const first = service.world().orgs[0].id;
+        return service.events.list(100_000).filter((e) => (e.org ?? first) === orgId);
+    };
+
     app.get('/admin/activity', (req, res) => {
-        if (!adminCaller(req, res)) return;
+        const orgId = adminOrg(req, res);
+        if (!orgId) return;
         const days = Math.min(Math.max(Number(req.query.days) || 14, 1), 90);
         const since = new Date(Date.now() - days * 86_400_000).toISOString();
-        const world = service.world();
+        const world = orgView(service.world(), orgId);
         const names = new Map(world.people.map((p) => [p.id, p.name]));
-        const events = service.events.list(100_000).filter((e) => e.source === 'mcp' && e.at >= since);
+        const events = eventsOf(orgId).filter((e) => e.source === 'mcp' && e.at >= since);
         const people = new Map(world.people.map((p) => [p.id, {
             id: p.id, name: p.name, email: p.email ?? null, saves: 0, recalls: 0, other: 0, errors: 0,
             factsSaved: 0, apps: {} as Record<string, number>, firstAt: null as string | null, lastAt: null as string | null,
@@ -294,10 +323,13 @@ async function main() {
     const seeAll = process.env.MEMORY_ADMIN_SEE_ALL === 'true';
     // Every interaction, for the whole team or one person (insights.ts decides what text the admin may see).
     app.get('/admin/interactions', (req, res) => {
-        if (!adminCaller(req, res)) return;
+        const orgId = adminOrg(req, res);
+        if (!orgId) return;
         const kind = ['remember', 'recall', 'file', 'dream'].includes(String(req.query.kind)) ? req.query.kind as 'remember' | 'recall' | 'file' | 'dream' : null;
-        res.json(interactions(service.events.list(100_000), service.world(), {
+        const world = service.world();
+        res.json(interactions(eventsOf(orgId), orgView(world, orgId), {
             viewer: access.personFor(bearer(req))!,
+            personalSpace: (personId) => personalSpace(world, orgId, personId),
             days: Math.min(Math.max(Number(req.query.days) || 14, 1), 90),
             person: str(req.query.person) && req.query.person !== 'all' ? String(req.query.person) : null,
             kind,
@@ -309,12 +341,11 @@ async function main() {
 
     // Files one memory space's waiting messages now instead of when its buffer is full: {"scope": "personal:p-ankit"}.
     app.post('/admin/file', async (req, res) => {
-        if (!adminCaller(req, res)) return;
+        const orgId = adminOrg(req, res);
+        if (!orgId) return;
         const scope = str(req.body?.scope) ?? '';
-        const world = service.world();
-        const known = scope.startsWith('personal:') ? world.people.some((p) => `personal:${p.id}` === scope) : world.teams.some((t) => `team:${t.id}` === scope);
-        if (!known) {
-            res.status(400).json({ error: 'Send {"scope": "personal:<person id>"} or {"scope": "team:<team id>"}' });
+        if (!orgSpaces(service.world(), orgId).includes(scope)) {
+            res.status(400).json({ error: "Send {\"scope\": \"personal:<person id>\"} or {\"scope\": \"team:<team id>\"}, one of this org's memory spaces" });
             return;
         }
         try {
@@ -331,11 +362,12 @@ async function main() {
 
     // Runs the nightly dream now, over every memory space of the served versions (MEMORY_DREAM_STEPS).
     app.post('/admin/dream', async (req, res) => {
-        if (!adminCaller(req, res)) return;
+        const orgId = adminOrg(req, res);
+        if (!orgId) return;
         try {
             const runs = [];
             for (const version of APPROACH_NAMES.filter((v) => v.startsWith('temporal-kg'))) {
-                const { scopes, notes, ms } = await service.dreamAll(version);
+                const { scopes, notes, ms } = await service.dreamAll(version, 'admin', orgId);
                 runs.push({ version: urlName(version), scopes, ms, aliases: notes.filter((n) => n.includes('also called')).length, profiles: notes.filter((n) => n.includes(': profile: ')).length, failures: notes.filter((n) => n.includes('dreaming failed')).length });
             }
             res.json({ runs });
@@ -345,12 +377,13 @@ async function main() {
     });
 
     app.get('/admin/graph', async (req, res) => {
-        if (!adminCaller(req, res)) return;
+        const orgId = adminOrg(req, res);
+        if (!orgId) return;
         try {
             const caller = access.personFor(bearer(req))!;
             const version = FEATURED_VERSIONS[0];
-            const graph = await service.graph(version, caller, undefined, null, req.query.history === '1', seeAll);
-            const waiting = await service.workingMemory(version, caller, undefined, seeAll);
+            const graph = await service.graph(version, caller, undefined, null, req.query.history === '1', seeAll, orgId);
+            const waiting = await service.workingMemory(version, caller, undefined, seeAll, orgId);
             res.json({ version: urlName(version), viewer: service.world().people.find((p) => p.id === caller)?.name ?? caller, seeAll, ...(graph ?? { nodes: [], edges: [] }), waiting: waiting ?? [] });
         } catch (error: any) {
             res.status(500).json({ error: error?.message ?? String(error) });
@@ -389,7 +422,20 @@ async function main() {
             }
             person = owner;
         }
-        const server = buildMcpServer(service, { version, person, team: str(req.query.team), source: 'mcp' });
+        // The org: ?org= on the connection URL, the default org when absent. The person must be a member of it.
+        const orgRef = str(req.query.org);
+        let orgId: string;
+        try {
+            orgId = findOrg(service.world(), orgRef).id;
+        } catch {
+            res.status(404).json({ jsonrpc: '2.0', error: { code: -32001, message: `Unknown org "${orgRef}"` }, id: null });
+            return;
+        }
+        if (access.enabled && person && !orgRole(service.world(), orgId, person)) {
+            res.status(403).json({ jsonrpc: '2.0', error: { code: -32001, message: 'Not a member of this org' }, id: null });
+            return;
+        }
+        const server = buildMcpServer(service, { version, org: orgId, person, team: str(req.query.team), source: 'mcp' });
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         res.on('close', () => {
             transport.close();

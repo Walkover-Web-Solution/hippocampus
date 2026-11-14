@@ -228,11 +228,13 @@ export class TemporalKgApproach implements MemoryApproach {
     // scope rules and gate decision).
     // The background timer's job: file every buffer (scopes ending in `scopeSuffix`) whose oldest message has
     // waited WORKING_MEMORY.maxAgeMinutes. Returns the notes of each filing.
-    async consolidateOverdue(now: Date, directory: PersonRef[], scopeSuffix = ''): Promise<string[]> {
+    async consolidateOverdue(now: Date, directory: PersonRef[] | ((scope: Scope) => PersonRef[]), scopeSuffix = ''): Promise<string[]> {
         if (!this.options.consolidate) return [];
         const before = new Date(now.getTime() - WORKING_MEMORY.maxAgeMinutes * 60_000).toISOString();
         const notes: string[] = [];
-        for (const scope of await this.db().overdueBufferScopes(before, scopeSuffix)) notes.push(...(await this.consolidate(scope, directory)));
+        for (const scope of await this.db().overdueBufferScopes(before, scopeSuffix)) {
+            notes.push(...(await this.consolidate(scope, typeof directory === 'function' ? directory(scope) : directory)));
+        }
         return notes;
     }
 

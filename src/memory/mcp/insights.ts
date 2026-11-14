@@ -10,13 +10,18 @@ const DUP = /^(?:#\d+ ([^:]+): )?((?:personal|team):\S+) duplicate of existing: 
 const WAIT = /^working memory \(((?:personal|team):[^)]+)\)/;
 
 // seeAll: show everything to the admin, personal memory included (testing with a small team; MEMORY_ADMIN_SEE_ALL).
-export interface InteractionOptions { viewer: string; days: number; person?: string | null; kind?: 'remember' | 'recall' | 'file' | 'dream' | null; limit?: number; now?: number; seeAll?: boolean }
+// personalSpace: a person's personal memory space in this org (default "personal:<id>").
+export interface InteractionOptions {
+    viewer: string; days: number; person?: string | null; kind?: 'remember' | 'recall' | 'file' | 'dream' | null; limit?: number; now?: number; seeAll?: boolean;
+    personalSpace?: (personId: string) => string;
+}
 
 export function interactions(all: MemoryEvent[], world: World, opts: InteractionOptions) {
     const now = opts.now ?? Date.now();
     const since = new Date(now - opts.days * 86_400_000).toISOString();
     const names = new Map(world.people.map((p) => [p.id, p.name]));
-    const ownScopes = new Set([`personal:${opts.viewer}`, ...world.memberships.filter((m) => m.personId === opts.viewer).map((m) => `team:${m.teamId}`)]);
+    const personal = opts.personalSpace ?? ((id: string) => `personal:${id}`);
+    const ownScopes = new Set([personal(opts.viewer), ...world.memberships.filter((m) => m.personId === opts.viewer).map((m) => `team:${m.teamId}`)]);
     const readable = { has: (scope: string) => !!opts.seeAll || ownScopes.has(scope) };
     const side = (scope: string) => (scope.startsWith('team:') ? 'team' as const : 'personal' as const);
     const nameOf = (id: string) => names.get(id) ?? id;
@@ -46,7 +51,7 @@ export function interactions(all: MemoryEvent[], world: World, opts: Interaction
             app: e.client ?? 'unknown', status: e.status, ms: e.ms ?? null, error: e.status === 'error' ? e.error ?? 'error' : null,
         };
         if (e.source === 'system') {
-            const space = e.person !== 'system' ? `personal:${e.person}` : `team:${e.team}`;
+            const space = e.person !== 'system' ? personal(e.person) : `team:${e.team}`;
             const filed = Number(/^consolidated (\d+) message/.exec(steps[0]?.text ?? '')?.[1] ?? 0);
             const added = facts.filter((f) => f.kind !== 'duplicate').length;
             const dreamt = (e.kind === 'dream' ? steps : []).filter((s) => /: (also called|profile:) /.test(s.text));

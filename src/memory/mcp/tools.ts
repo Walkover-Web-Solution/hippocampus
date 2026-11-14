@@ -4,15 +4,18 @@ import { z } from 'zod/v3';
 import { formatMemories } from '../core/answer';
 import type { RecalledMemory } from '../core/types';
 import type { MemoryEvent } from './events';
+import { orgView } from './orgs';
 import { PromptSet, promptSet } from './prompts';
 import { MemoryService } from './service';
 
-// The MCP face of one memory version. Identity (who is speaking, which team they're in) comes from
-// the connection (URL query or stdio flags); every tool can override the team. All text the agent
-// reads comes from a prompt set (prompts.ts).
+// The MCP face of one memory version. Identity (who is speaking, in which org, which team they're in) comes
+// from the connection (URL query or stdio flags); every tool can override the team, never the org. All text
+// the agent reads comes from a prompt set (prompts.ts).
 
 export interface Connection {
     version: string;
+    // id, slug or name; none: the default org.
+    org?: string | null;
     person?: string;
     team?: string | null;
     source: MemoryEvent['source'];
@@ -46,7 +49,7 @@ export function buildMcpServer(service: MemoryService, connection: Connection, p
         const context = typeof (args as { context?: unknown }).context === 'string' ? (args as { context: string }).context.trim() : '';
         const turns = [{ role: 'user' as const, content: user_message }, ...(assistant_message ? [{ role: 'assistant' as const, content: assistant_message }] : [])];
         const { event, done } = service.remember({
-            version: connection.version, person: connection.person, team: team(teamOverride), kind: inferred ? 'agent' : 'user',
+            version: connection.version, org: connection.org, person: connection.person, team: team(teamOverride), kind: inferred ? 'agent' : 'user',
             agent: client() ?? 'mcp', turns, source: connection.source, client: client(),
             // An agent passes its reply only when the user confirmed something in it (see assistant_message).
             assistantConfirmed: !!assistant_message,
@@ -73,7 +76,7 @@ export function buildMcpServer(service: MemoryService, connection: Connection, p
         annotations: { readOnlyHint: true },
     }, async ({ query, team: teamOverride, as_of, include_unconfirmed, limit }) => {
         const result = await service.recall({
-            version: connection.version, person: connection.person, team: team(teamOverride), query, asOf: as_of ?? null,
+            version: connection.version, org: connection.org, person: connection.person, team: team(teamOverride), query, asOf: as_of ?? null,
             includeProposed: include_unconfirmed ?? false, topK: limit ?? 8, source: connection.source, client: client(),
         });
         if (result.status === 'error') return { isError: true, content: [{ type: 'text', text: `Recall failed: ${result.error}` }] };
@@ -86,7 +89,7 @@ export function buildMcpServer(service: MemoryService, connection: Connection, p
         inputSchema: { team: teamParam },
         annotations: { readOnlyHint: true },
     }, async ({ team: teamOverride }) => {
-        const memories = await service.list(connection.version, connection.person, team(teamOverride));
+        const memories = await service.list(connection.version, connection.person, team(teamOverride), null, connection.org);
         return { content: [{ type: 'text', text: recallText(memories, prompts) }] };
     });
 
@@ -96,11 +99,14 @@ export function buildMcpServer(service: MemoryService, connection: Connection, p
         inputSchema: {},
         annotations: { readOnlyHint: true },
     }, async () => {
-        const { person, teamId } = service.identity(connection.person, connection.team);
-        const world = service.world();
+        const { person, teamId, orgId } = service.identity(connection.person, connection.team, connection.org);
+        const all = service.world();
+        const world = orgView(all, orgId);
         const teamName = (id: string) => world.teams.find((t) => t.id === id)?.name ?? id;
         const teams = world.memberships.filter((m) => m.personId === person.id).map((m) => `${teamName(m.teamId)} (${m.teamId}, ${m.role})`);
-        return { content: [{ type: 'text', text: `You are ${person.name} (${person.id}). Active team: ${teamId ? `${teamName(teamId)} (${teamId})` : 'none'}. Your teams: ${teams.join(', ') || 'none'}.` }] };
+        // The org only when there is more than one, so a single-org server reads as before.
+        const org = all.orgs.length > 1 ? `Org: ${world.orgs[0].name}. ` : '';
+        return { content: [{ type: 'text', text: `You are ${person.name} (${person.id}). ${org}Active team: ${teamId ? `${teamName(teamId)} (${teamId})` : 'none'}. Your teams: ${teams.join(', ') || 'none'}.` }] };
     });
 
     return server;

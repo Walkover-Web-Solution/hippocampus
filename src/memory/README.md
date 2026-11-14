@@ -68,6 +68,14 @@ password: anyone who has it acts as that person. It is a stopgap until OAuth sig
 Calling it again with the same email issues a new token and the old one (and its link) stops working. Issued tokens are stored only as
 hashes (`.memory-data/mcp/tokens.json`). The token decides who is speaking; a `person` in the URL is ignored.
 
+**Orgs** (`mcp/orgs.ts`). The roster can hold several orgs (`orgs`, `orgMembers`, and an `orgId` on each team);
+a roster without them is one org. Nothing crosses an org: a request sees only its org's people, teams and memory
+spaces, and personal memory is per org (`personal:<person>@<org>`; the first org keeps `personal:<person>`, so
+its data from before orgs needs no migration). A person is one account (keyed by email) in any number of orgs.
+A connection names its org with `?org=<slug>` (none: the default org), and the person must be a member of it.
+Admin endpoints act on one org (`?org=` or `"org"` in the body) and need an owner or admin of that org; adding
+someone already using the memory to another org keeps their token, which then works there too.
+
 ## Approaches
 
 The registry (`approaches/registry.ts`) keeps the five methods that held up, plus the control:

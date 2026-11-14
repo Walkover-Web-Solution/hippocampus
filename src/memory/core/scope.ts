@@ -2,18 +2,19 @@ import { IdentityDirectory } from './identity';
 import { IngestContext, Scope, personalScope, teamScope } from './types';
 
 // Reads see the reader's personal scope plus the active team only; there is no cross-team read.
-export function readableScopes(dir: IdentityDirectory, personId: string, activeTeamId: string | null, at: Date): Scope[] {
-    const scopes = [personalScope(personId)];
+// personal: the reader's personal space when it isn't the plain one (the memory server's orgs keep one per org).
+export function readableScopes(dir: IdentityDirectory, personId: string, activeTeamId: string | null, at: Date, personal: Scope = personalScope(personId)): Scope[] {
+    const scopes = [personal];
     if (activeTeamId && dir.isMember(personId, activeTeamId, at)) scopes.push(teamScope(activeTeamId));
     return scopes;
 }
 
-export function writableScopes(dir: IdentityDirectory, personId: string, activeTeamId: string | null, at: Date): Scope[] {
-    return readableScopes(dir, personId, activeTeamId, at);
+export function writableScopes(dir: IdentityDirectory, personId: string, activeTeamId: string | null, at: Date, personal?: Scope): Scope[] {
+    return readableScopes(dir, personId, activeTeamId, at, personal);
 }
 
-export function defaultScope(dir: IdentityDirectory, personId: string, activeTeamId: string | null, at: Date): Scope {
-    const scopes = writableScopes(dir, personId, activeTeamId, at);
+export function defaultScope(dir: IdentityDirectory, personId: string, activeTeamId: string | null, at: Date, personal?: Scope): Scope {
+    const scopes = writableScopes(dir, personId, activeTeamId, at, personal);
     return scopes.find((s) => s.startsWith('team:')) ?? scopes[0];
 }
 

@@ -27,6 +27,8 @@ export interface MemoryEvent {
     source: 'mcp' | 'ui' | 'stdio' | 'system';
     client: string | null;
     kind: EventKind;
+    // The org it happened in; events from before orgs have none and belong to the first org.
+    org?: string;
     person: string;
     team: string | null;
     status: EventStatus;
