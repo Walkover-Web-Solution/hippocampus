@@ -69,18 +69,22 @@ export async function gateExchange(msg: RawMessage): Promise<GateDecision> {
         {
             user: msg.actorName,
             active_team: msg.activeTeamId ?? 'none',
-            source: msg.kind === 'agent' ? 'notes an agent inferred' : 'chat with an AI assistant',
+            source: msg.relayed
+                ? `a message by ${msg.relayed.saidBy}${msg.relayed.where ? ` (${msg.relayed.where})` : ''} that the user's agent read and saved`
+                : msg.kind === 'agent' ? 'notes an agent inferred' : 'chat with an AI assistant',
             earlier_turns: msg.context.length ? renderTurns(msg.context) : '(none)',
             new_turns: renderTurns(msg.turns),
         },
         QUESTIONS
     );
-    return applyGate({
+    const decision = applyGate({
         memorable: answers.memorable.noul,
         hypothetical: answers.hypothetical.noul,
         private_only: answers.private_only.noul,
         assistant_only: answers.assistant_only.noul,
     });
+    // Someone else's words are never the saver's private memory, and no assistant wrote them.
+    return msg.relayed ? { ...decision, forcePersonal: false, proposed: false } : decision;
 }
 
 // The gate only filters, so when Jev can't be reached (spend limit, outage) the exchange is extracted

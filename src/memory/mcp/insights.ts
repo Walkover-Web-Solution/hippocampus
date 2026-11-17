@@ -56,7 +56,7 @@ export function interactions(all: MemoryEvent[], world: World, opts: Interaction
             const added = facts.filter((f) => f.kind !== 'duplicate').length;
             const dreamt = (e.kind === 'dream' ? steps : []).filter((s) => /: (also called|profile:) /.test(s.text));
             return {
-                ...base, filedTo: side(space), skipped: null, waiting: false, visible: readable.has(space), message: null, query: null, facts, results: null,
+                ...base, filedTo: side(space), skipped: null, waiting: false, visible: readable.has(space), message: null, relayed: null, query: null, facts, results: null,
                 filed: e.kind === 'consolidate' ? { messages: filed, empty: filed > 0 && added === 0 } : null,
                 dreamt: e.kind === 'dream' ? {
                     profiles: dreamt.filter((s) => s.text.includes(': profile: ')).length,
@@ -69,14 +69,16 @@ export function interactions(all: MemoryEvent[], world: World, opts: Interaction
             const filedTo = waitingIn ? side(waitingIn) : facts[0]?.scope ?? null;
             const visible = !!opts.seeAll || e.person === opts.viewer || (waitingIn ? readable.has(waitingIn) : filedTo === 'team' && facts.every((f) => f.scope === 'team' && f.text !== null));
             const said = (e.message?.turns ?? []).filter((t) => t.role === 'user').map((t) => t.content).join('\n');
-            return { ...base, filedTo, skipped, waiting: !!waitingIn && !skipped, visible, message: visible ? said : null, query: null, facts, results: null, filed: null, dreamt: null };
+            // Someone else's words the person's agent read and saved (said_by): who said them and where.
+            const relayed = e.message?.relayed ?? null;
+            return { ...base, filedTo, skipped, waiting: !!waitingIn && !skipped, visible, message: visible ? said : null, relayed: visible ? relayed : null, query: null, facts, results: null, filed: null, dreamt: null };
         }
         const mems = e.memories ?? [];
         const shown = mems.filter((m) => readable.has(m.scope)).map((m) => ({ text: m.text, status: m.status, scope: side(m.scope), author: m.author ?? null }));
         // Someone else's question is shown only when everything it found was team memory the viewer can read.
         const visible = !!opts.seeAll || e.person === opts.viewer || (mems.length > 0 && mems.every((m) => m.scope.startsWith('team:') && readable.has(m.scope)));
         return {
-            ...base, filedTo: null, skipped: null, waiting: false, visible, message: null, facts,
+            ...base, filedTo: null, skipped: null, waiting: false, visible, message: null, relayed: null, facts,
             query: visible ? e.query?.text ?? null : null,
             results: {
                 team: mems.filter((m) => m.scope.startsWith('team:')).length, personal: mems.filter((m) => m.scope.startsWith('personal:')).length,
@@ -106,6 +108,8 @@ export function interactions(all: MemoryEvent[], world: World, opts: Interaction
         apps[r.app] = (apps[r.app] ?? 0) + 1;
     }
     const filings = rows.filter((r) => r.kind === 'file');
+    // Connections apps opened (MCP initialize), whether or not a tool was called after; recorded from 2026-11-17.
+    const connects = all.filter((e) => e.kind === 'connect' && e.at >= since && (!opts.person || e.person === opts.person));
     const avg = (xs: number[]) => (xs.length ? Math.round(xs.reduce((a, b) => a + b, 0) / xs.length) : null);
     const saves = rows.filter((r) => r.kind === 'remember');
     const recalls = rows.filter((r) => r.kind === 'recall');
@@ -120,6 +124,7 @@ export function interactions(all: MemoryEvent[], world: World, opts: Interaction
             avgSaveMs: avg(saves.map((r) => r.ms ?? 0).filter(Boolean)), avgRecallMs: avg(recalls.map((r) => r.ms ?? 0).filter(Boolean)),
             apps, daily: [...daily.values()], hoursUtc,
             filings: filings.length, emptyFilings: filings.filter((r) => r.filed?.empty).length, dreams: rows.filter((r) => r.kind === 'dream').length,
+            connections: connects.length, relayedSaves: saves.filter((r) => r.relayed).length,
         },
         events: (opts.kind ? rows.filter((r) => r.kind === opts.kind) : rows).slice(0, opts.limit ?? 200),
     };

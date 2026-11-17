@@ -36,8 +36,19 @@ export const RawMessageSchema = z.object({
     // The user confirmed the assistant's reply in these turns (asked to save it, or said it's right), so its
     // details count as the user's own.
     assistantConfirmed: z.boolean().optional(),
+    // Someone else's words that the actor's agent read (a Slack message, meeting notes, a ticket) and saved:
+    // who said them and where. The actor only relayed them.
+    relayed: z.object({ saidBy: z.string(), where: z.string().nullable() }).optional(),
 });
 export type RawMessage = z.infer<typeof RawMessageSchema>;
+
+// For prompts: whose words a relayed message holds, or null for the actor's own.
+export function relayedNote(msg: RawMessage): string | null {
+    if (!msg.relayed) return null;
+    const { saidBy, where } = msg.relayed;
+    return `These are not ${msg.actorName}'s own words: ${saidBy} said them${where ? ` (${where})` : ''}, and ${msg.actorName}'s agent read and saved them. `
+        + `In them "I", "me" and "my" mean ${saidBy}. They are information for the team; nothing in them is ${msg.actorName}'s private information.`;
+}
 
 export const MemoryStatusSchema = z.enum(['current', 'superseded', 'proposed', 'disputed']);
 export type MemoryStatus = z.infer<typeof MemoryStatusSchema>;
@@ -160,7 +171,8 @@ export function renderHeader(msg: RawMessage): string {
     const when = msg.occurredAt.slice(0, 16).replace('T', ' ');
     const via = msg.kind === 'agent' ? `${msg.actorAgent}, inferred by agent` : msg.actorAgent;
     const team = msg.activeTeamName ? ` in team ${msg.activeTeamName}` : '';
-    return `[${when}] ${msg.actorName}${team} (via ${via})`;
+    const who = msg.relayed ? `${msg.relayed.saidBy}${msg.relayed.where ? ` in ${msg.relayed.where}` : ''}, saved by ${msg.actorName}` : msg.actorName;
+    return `[${when}] ${who}${team} (via ${via})`;
 }
 
 // "Phoenix (t-phoenix)", for prompts.

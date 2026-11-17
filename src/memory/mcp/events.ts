@@ -6,7 +6,8 @@ import type { RecalledMemory, Turn } from '../core/types';
 // Persisted as JSONL (one line per change; later lines for the same id win), so a stdio server
 // started by Claude Desktop and the HTTP server's UI share one timeline.
 
-export type EventKind = 'remember' | 'recall' | 'list' | 'consolidate' | 'dream';
+// connect: an app opened a connection (MCP initialize); which app it was is in client.
+export type EventKind = 'remember' | 'recall' | 'list' | 'consolidate' | 'dream' | 'connect';
 export type EventStatus = 'queued' | 'running' | 'done' | 'error';
 export type StepKind =
     | 'gate' | 'new' | 'invalidated' | 'disputed' | 'duplicate' | 'proposed' | 'unchanged'
@@ -33,7 +34,10 @@ export interface MemoryEvent {
     team: string | null;
     status: EventStatus;
     // remember: the message as the approach received it; recall/list: the query.
-    message?: { kind: 'user' | 'agent'; agent: string; occurredAt: string; turns: Turn[]; context: Turn[]; assistantConfirmed?: boolean };
+    message?: {
+        kind: 'user' | 'agent'; agent: string; occurredAt: string; turns: Turn[]; context: Turn[]; assistantConfirmed?: boolean;
+        relayed?: { saidBy: string; where: string | null };
+    };
     query?: { text: string; asOf: string | null; includeProposed: boolean; topK: number; now: string };
     steps?: Step[];
     memories?: RecalledMemory[];

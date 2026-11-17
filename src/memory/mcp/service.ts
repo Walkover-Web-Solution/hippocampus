@@ -47,6 +47,8 @@ export interface RememberRequest {
     context?: Turn[];
     // The user confirmed the assistant turn (asked to save it): its details count as theirs.
     assistantConfirmed?: boolean;
+    // Someone else's words the person's agent read and saved: who said them and where.
+    relayed?: { saidBy: string; where: string | null };
     // ISO time the message happened; default now. Same time + different people = a concurrent write.
     occurredAt?: string;
     source: MemoryEvent['source'];
@@ -158,6 +160,7 @@ export class MemoryService {
             message: {
                 kind: req.kind ?? 'user', agent: req.agent ?? req.client ?? 'manual', occurredAt, turns: req.turns, context: req.context ?? [],
                 ...(req.assistantConfirmed ? { assistantConfirmed: true } : {}),
+                ...(req.relayed ? { relayed: req.relayed } : {}),
             },
         });
         this.noteWrite(req.version, occurredAt);
@@ -166,6 +169,17 @@ export class MemoryService {
         const done = previous.then(() => this.process(event, who));
         this.queues.set(req.version, done.catch(() => undefined));
         return { event, done };
+    }
+
+    // An app opened a connection for the person (MCP initialize): who, in which org, with which app. Lets the
+    // admin view tell people who are connected but never use the memory from people who never connected.
+    connected(req: { version: string; org?: string | null; person?: string; team?: string | null; client: string | null; source: MemoryEvent['source'] }): MemoryEvent {
+        const who = this.identity(req.person, req.team, req.org);
+        const id = randomUUID();
+        return this.events.record({
+            id, group: id, at: new Date().toISOString(), version: req.version, source: req.source, client: req.client,
+            kind: 'connect', org: who.orgId, person: who.person.id, team: who.teamId, status: 'done',
+        });
     }
 
     private async process(event: MemoryEvent, who: Identity): Promise<MemoryEvent> {
@@ -185,6 +199,7 @@ export class MemoryService {
                 activeTeamId: teamId, activeTeamName: teamId ? dir.team(teamId).name : null, sessionId: null,
                 turns: message.turns, context: message.context, occurredAt: message.occurredAt,
                 ...(message.assistantConfirmed ? { assistantConfirmed: true } : {}),
+                ...(message.relayed ? { relayed: message.relayed } : {}),
             };
             const result = await approach.ingest(msg, {
                 writableScopes: writableScopes(dir, person.id, teamId, at, personal).map((s) => this.ns(version, s)),

@@ -208,7 +208,8 @@ export class TemporalKgApproach implements MemoryApproach {
             .filter((t) => t.role !== 'assistant' || msg.assistantConfirmed)
             .map((t) => (t.role === 'assistant' ? `(confirmed from the assistant's reply) ${t.content}` : t.content))
             .join('\n');
-        const text = msg.kind === 'agent' ? `(inferred by an agent, unconfirmed) ${said}` : said;
+        const by = msg.relayed ? `(${msg.relayed.saidBy}${msg.relayed.where ? `, ${msg.relayed.where}` : ''}) ` : '';
+        const text = msg.kind === 'agent' ? `(inferred by an agent, unconfirmed) ${by}${said}` : `${by}${said}`;
         await graph.addBuffered({
             id: `${msg.id}@${scope}`, scope, at: msg.occurredAt, actor: actor.name, text,
             payload: JSON.stringify({ msg, ctx: { writableScopes: ctx.writableScopes, defaultScope: ctx.defaultScope, teamRole: ctx.teamRole, now: ctx.now.toISOString() }, gate }),
@@ -459,6 +460,8 @@ export class TemporalKgApproach implements MemoryApproach {
         const graph = this.db();
         const created: { uuid: string; fact: string; terms?: string[] }[] = [];
         const disputes = this.options.disputes || this.options.serial;
+        // A relayed message's facts are by whoever said them, saved by the actor.
+        const author = msg.relayed ? `${msg.relayed.saidBy} (saved by ${msg.actorName})` : msg.actorName;
 
         // 1. Resolve every entity a fact refers to, within the fact's scope.
         const kindOf = (name: string) => extraction.entities.find((e) => aliasKey(e.name) === aliasKey(name))?.kind ?? 'other';
@@ -507,7 +510,7 @@ export class TemporalKgApproach implements MemoryApproach {
             const racing = disputes
                 ? contradicted.filter((uuid) => {
                     const c = item.candidates.find((x) => x.uuid === uuid);
-                    return !!c?.author && c.author !== msg.actorName && Math.abs(Date.parse(c.created_at) - Date.parse(now)) <= DISPUTE_WINDOW_MS;
+                    return !!c?.author && c.author !== author && Math.abs(Date.parse(c.created_at) - Date.parse(now)) <= DISPUTE_WINDOW_MS;
                 })
                 : [];
             // valid_at is when the fact became true. The extractor sometimes gives the date the fact is about
@@ -530,7 +533,7 @@ export class TemporalKgApproach implements MemoryApproach {
                 invalid_at: endTime(item.fact.invalid_at),
                 created_at: now,
                 episode_ids: [msg.id],
-                author: msg.actorName,
+                author,
                 source: item.source.uuid,
                 target: item.target.uuid,
                 embedding: item.embedding,

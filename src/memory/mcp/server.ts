@@ -286,6 +286,8 @@ async function main() {
         const people = new Map(world.people.map((p) => [p.id, {
             id: p.id, name: p.name, email: p.email ?? null, saves: 0, recalls: 0, other: 0, errors: 0,
             factsSaved: 0, apps: {} as Record<string, number>, firstAt: null as string | null, lastAt: null as string | null,
+            // Connections apps opened (recorded from 2026-11-17 on), whether or not a tool was called after.
+            connections: 0, connectedWith: {} as Record<string, number>, lastConnectedAt: null as string | null,
         }]));
         const daily = new Map<string, { day: string; saves: number; recalls: number }>();
         for (let d = days - 1; d >= 0; d--) {
@@ -295,6 +297,15 @@ async function main() {
         const factsOf = (e: (typeof events)[number]) => (e.steps ?? []).filter((s) => s.kind === 'new' || s.kind === 'buffered' || s.kind === 'invalidated').length;
         for (const e of events) {
             const p = people.get(e.person);
+            if (e.kind === 'connect') {
+                if (p) {
+                    p.connections++;
+                    const app = e.client ?? 'unknown';
+                    p.connectedWith[app] = (p.connectedWith[app] ?? 0) + 1;
+                    if (!p.lastConnectedAt || e.at > p.lastConnectedAt) p.lastConnectedAt = e.at;
+                }
+                continue;
+            }
             const bucket = daily.get(e.at.slice(0, 10));
             if (e.kind === 'remember') bucket && bucket.saves++;
             if (e.kind === 'recall') bucket && bucket.recalls++;
@@ -312,7 +323,7 @@ async function main() {
             days, since,
             people: [...people.values()].sort((a, b) => (b.lastAt ?? '').localeCompare(a.lastAt ?? '') || a.name.localeCompare(b.name)),
             daily: [...daily.values()],
-            recent: events.slice(0, 60).map((e) => ({
+            recent: events.filter((e) => e.kind !== 'connect').slice(0, 60).map((e) => ({
                 at: e.at, person: names.get(e.person) ?? e.person, kind: e.kind, app: e.client ?? 'unknown', status: e.status, ms: e.ms ?? null,
                 facts: e.kind === 'remember' ? factsOf(e) : null, results: e.kind === 'recall' ? (e.memories?.length ?? 0) : null,
             })),
@@ -394,6 +405,8 @@ async function main() {
     // Two ways in: /mcp/<version> with the token in the Authorization header, or a private link
     // /u/<token>/mcp/<version> for apps that take only a URL. A link works like a password: anyone who
     // has it acts as that person, and reissuing the person's token (admin endpoint) revokes it.
+    // The app each person connected with (MCP clientInfo), per user agent; filled on initialize.
+    const appNames = new Map<string, string>();
     const handleMcp = async (req: any, res: any, pathToken?: string) => {
         const version = aliases.get(req.params.version) ?? req.params.version;
         if (!knownVersion(version)) {
@@ -435,7 +448,27 @@ async function main() {
             res.status(403).json({ jsonrpc: '2.0', error: { code: -32001, message: 'Not a member of this org' }, id: null });
             return;
         }
-        const server = buildMcpServer(service, { version, org: orgId, person, team: str(req.query.team), source: 'mcp' });
+        // Each request gets a new server, so only the initialize request carries the app's name: record the
+        // connection then, and keep the name for this person's later requests from the same user agent.
+        const team = str(req.query.team);
+        const appKey = `${person ?? ''}|${orgId}|${req.get?.('user-agent') ?? ''}`;
+        const messages: any[] = Array.isArray(req.body) ? req.body : [req.body];
+        const init = messages.find((m) => m?.method === 'initialize');
+        if (init) {
+            const info = init.params?.clientInfo;
+            const app = typeof info?.name === 'string' ? `${info.name}${typeof info.version === 'string' ? ` ${info.version}` : ''}`.slice(0, 80) : null;
+            if (app) appNames.set(appKey, app);
+            // Counted once it succeeded (apps retry a refused initialize).
+            res.on('finish', () => {
+                if (res.statusCode >= 400) return;
+                try {
+                    service.connected({ version, org: orgId, person, team, client: app ?? req.get?.('user-agent')?.slice(0, 80) ?? null, source: 'mcp' });
+                } catch {
+                    // An unknown team or person fails on the tool call itself, with its message.
+                }
+            });
+        }
+        const server = buildMcpServer(service, { version, org: orgId, person, team, source: 'mcp', client: appNames.get(appKey) ?? req.get?.('user-agent')?.slice(0, 80) ?? null });
         const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         res.on('close', () => {
             transport.close();

@@ -68,6 +68,12 @@ password: anyone who has it acts as that person. It is a stopgap until OAuth sig
 Calling it again with the same email issues a new token and the old one (and its link) stops working. Issued tokens are stored only as
 hashes (`.memory-data/mcp/tokens.json`). The token decides who is speaking; a `person` in the URL is ignored.
 
+Agents that run on a schedule or read Slack, meetings or tickets have no user talking, so they save what someone
+there states with `said_by` (and `where`) on `remember` (prompt set v4): the facts are credited to that person,
+saved by the connection's person, and never filed as the saver's private memory. Each connection an app opens
+(MCP `initialize`) is recorded as a `connect` event with the app's name, so `/admin/activity` shows people who
+are connected but never call a tool (`connections`, `connectedWith`, `lastConnectedAt`).
+
 **Orgs** (`mcp/orgs.ts`). The roster can hold several orgs (`orgs`, `orgMembers`, and an `orgId` on each team);
 a roster without them is one org. Nothing crosses an org: a request sees only its org's people, teams and memory
 spaces, and personal memory is per org (`personal:<person>@<org>`; the first org keeps `personal:<person>`, so

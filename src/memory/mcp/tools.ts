@@ -19,6 +19,9 @@ export interface Connection {
     person?: string;
     team?: string | null;
     source: MemoryEvent['source'];
+    // The app, when known from outside this server instance: over stateless HTTP each request gets a new
+    // server, so only the request that initializes knows the app's name; the server remembers it per person.
+    client?: string | null;
 }
 
 export function recallText(memories: RecalledMemory[], prompts: PromptSet): string {
@@ -29,7 +32,8 @@ export function recallText(memories: RecalledMemory[], prompts: PromptSet): stri
 
 export function buildMcpServer(service: MemoryService, connection: Connection, prompts: PromptSet = promptSet()): McpServer {
     const server = new McpServer({ name: prompts.serverName(connection.version), version: '0.1.0' }, { instructions: prompts.instructions });
-    const client = () => server.server.getClientVersion()?.name ?? null;
+    const client = () => server.server.getClientVersion()?.name ?? connection.client ?? null;
+    const relay = prompts.remember.relay;
     const team = (override?: string) => (override === undefined ? connection.team : override);
     const teamParam = z.string().optional().describe(prompts.team);
 
@@ -39,6 +43,10 @@ export function buildMcpServer(service: MemoryService, connection: Connection, p
         inputSchema: {
             user_message: z.string().min(1).describe(prompts.remember.userMessage),
             ...(prompts.remember.context ? { context: z.string().optional().describe(prompts.remember.context) } : {}),
+            ...(relay ? {
+                said_by: z.string().optional().describe(relay.saidBy),
+                where: z.string().optional().describe(relay.where),
+            } : {}),
             assistant_message: z.string().optional().describe(prompts.remember.assistantMessage),
             inferred: z.boolean().optional().describe(prompts.remember.inferred),
             team: teamParam,
@@ -46,13 +54,22 @@ export function buildMcpServer(service: MemoryService, connection: Connection, p
         },
     }, async (args) => {
         const { user_message, assistant_message, inferred, team: teamOverride, wait } = args;
-        const context = typeof (args as { context?: unknown }).context === 'string' ? (args as { context: string }).context.trim() : '';
-        const turns = [{ role: 'user' as const, content: user_message }, ...(assistant_message ? [{ role: 'assistant' as const, content: assistant_message }] : [])];
+        const text = (key: string) => {
+            const v = (args as Record<string, unknown>)[key];
+            return typeof v === 'string' ? v.trim() : '';
+        };
+        const context = text('context');
+        // Someone else's words the agent read (Slack, meeting notes, a ticket): credited to them, saved by this person.
+        const saidBy = text('said_by');
+        const relayed = saidBy ? { saidBy, where: text('where') || null } : undefined;
+        const turns = [{ role: 'user' as const, content: user_message }, ...(assistant_message && !relayed ? [{ role: 'assistant' as const, content: assistant_message }] : [])];
         const { event, done } = service.remember({
             version: connection.version, org: connection.org, person: connection.person, team: team(teamOverride), kind: inferred ? 'agent' : 'user',
             agent: client() ?? 'mcp', turns, source: connection.source, client: client(),
             // An agent passes its reply only when the user confirmed something in it (see assistant_message).
-            assistantConfirmed: !!assistant_message,
+            assistantConfirmed: !!assistant_message && !relayed,
+            // Stored at the time it is saved, not back-dated: an older message must not replace newer knowledge.
+            relayed,
             // The agent's note on who or what the message refers to: earlier conversation, used only to resolve references.
             context: context ? [{ role: 'assistant' as const, content: `In this conversation: ${context}` }] : undefined,
         });

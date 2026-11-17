@@ -7,7 +7,11 @@ export interface PromptSet {
     serverName: (version: string) => string;
     instructions: string;
     // context: offered from v3 on, for naming who or what the message refers to.
-    remember: { description: string; userMessage: string; context?: string; assistantMessage: string; inferred: string; wait: string };
+    // relay: offered from v4 on, for saving what someone else said in a message, meeting or ticket the agent read.
+    remember: {
+        description: string; userMessage: string; context?: string; assistantMessage: string; inferred: string; wait: string;
+        relay?: { saidBy: string; where: string };
+    };
     recall: { description: string; query: string; asOf: string; includeUnconfirmed: string; limit: string };
     team: string;
     list: string;
@@ -108,11 +112,31 @@ const v3: PromptSet = {
     },
 };
 
-export const PROMPT_SETS: Record<string, PromptSet> = { v1, v2, v3 };
+// v3 plus saving what the agent reads: agents running on a schedule or in the background (a morning
+// briefing, a Slack digest) have no user talking, so v3's "when the user states" never fires for them. Seen
+// live on 2026-11-17: two such agents looked things up 5 times a day for a week and saved nothing. They save
+// what someone states in a message, meeting or ticket, credited to that person.
+const RELAY_RULE = "- Also when your task reads messages, meeting notes, tickets or emails (scheduled and background runs included, with no user talking) and someone there states one of these about the team's work: pass their words in `user_message`, who said it in `said_by` and where in `where`. Save each statement once: recall first, and skip what is already in memory, questions, small talk and ideas nobody decided.";
+const v4: PromptSet = {
+    ...v3,
+    instructions: v3.instructions.replace("\n- Never store secrets", `\n${RELAY_RULE}\n- Never store secrets`),
+    remember: {
+        ...v3.remember,
+        description: v3.remember.description.replace(' Examples:',
+            ' Also save what someone else states in a message, meeting, ticket or email your task reads (scheduled and background runs included): pass their words with said_by and where. Examples:'),
+        userMessage: "The user's words, copied verbatim (not a summary). If the information spans several of their recent messages, include each of them. With said_by: that person's words, verbatim.",
+        relay: {
+            saidBy: 'Full name of who said it, when these are not the user\'s words but someone\'s in a message, meeting, ticket or email you read (e.g. "Juned Khan"). Leave it out when the user said it.',
+            where: 'With said_by: where and when they said it, e.g. "Slack #gtwy, Nov 17" or "standup notes, Nov 17".',
+        },
+    },
+};
+
+export const PROMPT_SETS: Record<string, PromptSet> = { v1, v2, v3, v4 };
 
 // v2 won the tool-call eval on 2026-10-29 (held-out: 99% of needed saves vs 91%); v3 adds full names
-// (saves that name who "he" or "it" is: 30-80% with v2, 100% with v3 on dev).
-export function promptSet(name = process.env.MEMORY_MCP_PROMPTS || 'v3'): PromptSet {
+// (saves that name who "he" or "it" is: 30-80% with v2, 100% with v3 on dev); v4 adds saving what the agent reads.
+export function promptSet(name = process.env.MEMORY_MCP_PROMPTS || 'v4'): PromptSet {
     const set = PROMPT_SETS[name];
     if (!set) throw new Error(`Unknown MEMORY_MCP_PROMPTS "${name}". Known: ${Object.keys(PROMPT_SETS).join(', ')}`);
     return set;

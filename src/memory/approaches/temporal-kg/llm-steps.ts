@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { structured, type CompletionInfo } from '../../core/llm';
 import { selfFactsRule } from '../../core/scope-policy';
-import { PersonRef, RawMessage, renderTurns, teamLabel } from '../../core/types';
+import { PersonRef, RawMessage, relayedNote, renderTurns, teamLabel } from '../../core/types';
 
 // LLM steps of the graph pipeline: extraction, entity de-duplication and fact resolution
 // (duplicate / contradiction). Prompts follow Graphiti's approach.
@@ -62,6 +62,7 @@ export async function extractGraph(input: ExtractInput): Promise<GraphExtraction
         `App: ${msg.actorAgent}${msg.kind === 'agent' ? " (these are notes an agent inferred, not the user's own words)" : ''}`,
         ...(msg.assistantConfirmed ? ["The user confirmed the assistant's reply in the new turns (asked to save it): its details count as stated by the user."] : []),
         `User: ${input.actor.name}`,
+        ...(relayedNote(msg) ? [relayedNote(msg)!] : []),
         `Active team: ${teamLabel(msg)}`,
         '',
         'People:',
@@ -109,7 +110,7 @@ export async function extractBatch(input: { messages: BatchMessage[]; directory:
         '',
         'Messages:',
         ...input.messages.map(({ msg, actor }, i) => [
-            `#${i} — time ${msg.occurredAt}; speaker ${actor.name}; active team ${teamLabel(msg)}; app ${msg.actorAgent}${msg.kind === 'agent' ? " (notes an agent inferred, not the speaker's own words)" : ''}${msg.assistantConfirmed ? "; the speaker confirmed the assistant's reply (asked to save it), so its details count as stated by the speaker" : ''}`,
+            `#${i} — time ${msg.occurredAt}; speaker ${actor.name}; active team ${teamLabel(msg)}; app ${msg.actorAgent}${msg.kind === 'agent' ? " (notes an agent inferred, not the speaker's own words)" : ''}${msg.assistantConfirmed ? "; the speaker confirmed the assistant's reply (asked to save it), so its details count as stated by the speaker" : ''}${msg.relayed ? `. ${relayedNote(msg)}` : ''}`,
             // Earlier turns only resolve references ("he", "the migration"); facts come from the message itself.
             ...(msg.context.length ? [`(context only, don't extract from it:)\n${renderTurns(msg.context)}`] : []),
             renderTurns(msg.turns),
