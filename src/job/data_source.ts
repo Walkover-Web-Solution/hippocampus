@@ -15,12 +15,43 @@ const dbName = env.MONGO_DB_NAME || 'hippocampus';
 // "false" to bring the stream back up without re-publishing the missed window.
 const BACKFILL_ON_HISTORY_LOSS = process.env.RAG_SYNC_BACKFILL !== 'false';
 const BACKFILL_BATCH_SIZE = 100;
+const HEARTBEAT_INTERVAL = 30 * 1000;
+const REOPEN_BASE_DELAY = 2 * 1000;
+const REOPEN_MAX_DELAY = 60 * 1000;
+const HEALTHY_RUN_MS = 60 * 1000;
+
+// Mongo re-emits "connect" after a dropped connection is re-established. Only one
+// supervisor may run, or a reconnect would leave two streams publishing every change twice.
+let supervising = false;
 
 export const ragSyncJob = async (jobName: string = "rag-sync") => {
     mongoService().on("connect", async (connection: MongoClient) => {
+        if (supervising) return;
+        supervising = true;
         const collection = connection.db(dbName).collection('resources');
-        await watchResources(connection, collection, jobName);
+        await superviseResourceStream(connection, collection, jobName);
     })
+}
+
+// A change stream can stop delivering in two ways: it throws, or it simply ends and
+// pipeline() resolves. The second one used to return out of the job for good, leaving
+// the process up and healthy-looking while nothing was published. Both now reopen.
+async function superviseResourceStream(connection: MongoClient, collection: Collection<Document>, jobName: string) {
+    let failures = 0;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+        const startedAt = Date.now();
+        try {
+            await watchResources(connection, collection, jobName);
+            logger.error(`[${jobName}] change stream ended without an error; reopening.`);
+        } catch (error: any) {
+            logger.error(`[${jobName}] change stream failed, reopening.`, error);
+        }
+        // A stream that ran for a while and then stopped is a one-off; one that stops
+        // the moment it opens is a loop, and only the second deserves a longer wait.
+        failures = Date.now() - startedAt >= HEALTHY_RUN_MS ? 0 : failures + 1;
+        await delay(Math.min(REOPEN_BASE_DELAY * 2 ** Math.min(failures, 5), REOPEN_MAX_DELAY));
+    }
 }
 
 async function watchResources(connection: MongoClient, collection: Collection<Document>, jobName: string) {
@@ -31,7 +62,26 @@ async function watchResources(connection: MongoClient, collection: Collection<Do
         startAfter: (pointer) ? { "_data": pointer } : null
     }
     const stream = collection.watch([], options);
-    await handleResourceStream(stream, jobName, connection, collection, pointer);
+    const readable: Readable = stream.stream();
+
+    // A stream that is closed underneath us may never end the readable on its own, so
+    // check it rather than wait. Destroying the readable settles pipeline() and hands
+    // control back to the supervisor.
+    const heartbeat = setInterval(() => {
+        if (stream.closed) {
+            readable.destroy(new Error('change stream closed'));
+            return;
+        }
+        JobPointer.beat(jobName).catch(() => undefined);
+    }, HEARTBEAT_INTERVAL);
+
+    try {
+        await JobPointer.beat(jobName);
+        await handleResourceStream(stream, readable, jobName, connection, collection, pointer);
+    } finally {
+        clearInterval(heartbeat);
+        await stream.close().catch(() => undefined);
+    }
 }
 
 // Mongo drops the resume point once it falls out of the oplog window. The token is
@@ -49,29 +99,23 @@ export function resumeTokenTime(token?: string | null): Date | null {
     return Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000) : null;
 }
 
-async function handleResourceStream(changeStream: ChangeStream, jobName: string, connection: MongoClient, collection: Collection<Document>, pointer: string | null) {
-    const readableStream: Readable = changeStream.stream();
+async function handleResourceStream(changeStream: ChangeStream, readableStream: Readable, jobName: string, connection: MongoClient, collection: Collection<Document>, pointer: string | null) {
     try {
         await pipeline(readableStream, new FilterOutNull(), new FilterUpdate(['metadata']), new MetaData(), new PublishEvent(), new Pointer(jobName).on("data", (data) => {
             logger.info(data?.fullDocument?._id);
         }));
     } catch (error: any) {
-        if (isHistoryLost(error)) {
-            const lostFrom = resumeTokenTime(pointer);
-            logger.error(`[${jobName}] resume point ${lostFrom ? `from ${lostFrom.toISOString()} ` : ''}is no longer in the oplog. Dropping the token and restarting the stream.`);
-            await JobPointer.clearPointer(jobName);
-            await changeStream.close().catch(() => undefined);
-            if (BACKFILL_ON_HISTORY_LOSS) {
-                await backfillSince(connection, collection, lostFrom, jobName);
-            } else {
-                logger.warn(`[${jobName}] RAG_SYNC_BACKFILL=false, skipping replay of the missed window.`);
-            }
-            return watchResources(connection, collection, jobName);
+        if (!isHistoryLost(error)) throw error;
+        const lostFrom = resumeTokenTime(pointer);
+        logger.error(`[${jobName}] resume point ${lostFrom ? `from ${lostFrom.toISOString()} ` : ''}is no longer in the oplog. Dropping the token and restarting the stream.`);
+        await JobPointer.clearPointer(jobName);
+        await changeStream.close().catch(() => undefined);
+        if (BACKFILL_ON_HISTORY_LOSS) {
+            await backfillSince(connection, collection, lostFrom, jobName);
+        } else {
+            logger.warn(`[${jobName}] RAG_SYNC_BACKFILL=false, skipping replay of the missed window.`);
         }
-        console.error(error);
-        // TODO: Send Notification
-        await delay(5000);
-        process.exit(1);
+        // Returning hands control to the supervisor, which reopens from the cleared pointer.
     }
 }
 

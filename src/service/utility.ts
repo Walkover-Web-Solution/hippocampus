@@ -71,6 +71,10 @@ export function getDefaultPicture(name: string) {
 
 
 const pointerKey = (jobName: string) => `hippocampus:pointer:${jobName}`;
+// The pointer only moves when a document actually changes, so on its own it cannot
+// tell a stalled stream apart from a quiet one. The heartbeat moves whether or not
+// anything changed, which makes a stall externally visible.
+const heartbeatKey = (jobName: string) => `hippocampus:heartbeat:${jobName}`;
 export class JobPointer {
 
     static async getPointer(jobName: string): Promise<string | null> {
@@ -82,6 +86,14 @@ export class JobPointer {
     }
     static async clearPointer(jobName: string) {
         await redis.del(pointerKey(jobName));
+    }
+    static async beat(jobName: string) {
+        await redis.set(heartbeatKey(jobName), new Date().toISOString());
+    }
+    static async getHeartbeat(jobName: string): Promise<Date | null> {
+        const beat = await redis.get(heartbeatKey(jobName));
+        const at = beat ? new Date(beat) : null;
+        return at && !Number.isNaN(at.getTime()) ? at : null;
     }
 }
 
