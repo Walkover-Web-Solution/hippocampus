@@ -135,9 +135,14 @@ async function backfillSince(connection: MongoClient, collection: Collection<Doc
 
     const flush = async () => {
         if (!batch.length) return;
-        const ids = batch.map((doc) => doc._id?.toString());
-        const alreadyChunked = new Set<string>(await chunks.distinct('resourceId', { resourceId: { $in: ids } }));
-        const missed = batch.filter((doc) => !alreadyChunked.has(doc._id?.toString()));
+        // chunks.resourceId is an ObjectId that only looks like a string once logged, so
+        // querying it with strings silently matches nothing and re-publishes everything.
+        const ids = batch.map((doc) => doc._id).filter(Boolean);
+        const alreadyChunked = new Set<string>(
+            (await chunks.distinct('resourceId', { resourceId: { $in: [...ids, ...ids.map(String)] } }))
+                .map((id: any) => String(id))
+        );
+        const missed = batch.filter((doc) => !alreadyChunked.has(String(doc._id)));
         batch = [];
         if (!missed.length) return;
         await pipeline(
